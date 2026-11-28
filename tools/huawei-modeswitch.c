@@ -12,6 +12,15 @@
  * не реагирует и остаётся флешкой. Поэтому способы перебираются по очереди, и после
  * каждого мы ЖДЁМ и проверяем PID в sysfs — переподключение занимает секунды, а не
  * мгновение (upstream usb_modeswitch держит для этих PID CheckSuccess=20).
+ *
+ * Между способами шину ОБЯЗАТЕЛЬНО сбрасываем (USBDEVFS_RESET), даже если предыдущая
+ * команда вернула CSW со статусом 0. Balong в E3372h HiLink (в том числе с исходным
+ * storage-PID 12d1:14fe, а не только 1f01) имеет одноразовый триггер: приняв любую
+ * валидную `0x11 0x06 ...`, он выставляет флаг «команда уже принята» и дальше только
+ * ACK-ает последующие bulk-команды, игнорируя их. Снять флаг до переподключения
+ * можно только сбросом шины. PID здесь ни при чём: первым всегда идёт проверенный
+ * PPP-вариант, а рабочий HiLink-вариант получает свою попытку уже после сброса.
+ *
  * Если не помог ни один — печатаем полный разбор дескрипторов: без него по одному
  * «не сработало» на чужой голове диагностировать нечего.
  *
@@ -66,11 +75,14 @@
 static const uint16_t storage_pids[] = { 0x14fe, 0x1f01, 0x1f02, 0x1446, 0x14ad, 0x1c0b, 0x1c1b };
 
 /*
- * Способы переключения, по порядку. Все три — стандартный CBW: signature "USBC",
- * tag, длина передачи, флаги, длина команды и сама SCSI-команда.
+ * Способы переключения. Все — стандартный CBW: signature "USBC", tag, длина
+ * передачи, флаги, длина команды и сама SCSI-команда.
  *
- * Первым идёт тот, что работает на нашей голове (E3372, 14fe -> 1506): менять
- * порядок нельзя, иначе рабочий сценарий начнёт ходить длинной дорогой.
+ * Первым всегда идёт тот, что работает на нашей голове (E3372, 14fe -> 1506):
+ * менять порядок по PID нельзя — HiLink-прошивка тоже часто приходит с 14fe,
+ * и тогда проверенный PPP-путь ушёл бы в конец очереди. Если модем «проглотил»
+ * первую команду, перед следующей делается USBDEVFS_RESET, который снимает
+ * одноразовый флаг Balong (см. заголовок файла).
  */
 struct method {
 	const char *name;
@@ -80,13 +92,27 @@ struct method {
 static const struct method methods[] = {
 	{
 		/* Вариант, которым переключается НАША голова (E3372, 14fe -> 1506).
-		 * Строго первым: он проверен на железе, и рабочий сценарий не должен
-		 * ходить длинной дорогой. Это не тот же байт-в-байт HuaweiNewMode, что
-		 * в upstream (см. следующий) — у него обнулён хвост профиля. */
+		 * Всегда первый: он проверен на железе, и рабочий сценарий не должен
+		 * ходить длинной дорогой. HiLink-прошивка с исходным PID 14fe его
+		 * «проглатывает», но следующий метод уйдёт уже после сброса шины.
+		 * Это не тот же байт-в-байт HuaweiNewMode, что в upstream (см.
+		 * следующий) — у него обнулён хвост профиля. */
 		"вариант E3372 (11 06 20 00 00 01)",
 		{ 0x55, 0x53, 0x42, 0x43, 0x12, 0x34, 0x56, 0x78,
 		  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11,
 		  0x06, 0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+		  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }
+	},
+	{
+		/* HiLink-команда из MobileBrServ/mbbservice с CD этого же модема
+		 * (версия 22.001.27.00.03). Проверена на железе: 12d1:1f01 ->
+		 * 12d1:14dc, после чего в Windows поднимается CDC ECM (MI_00/MI_01).
+		 * Отличается от предыдущего варианта позицией байта 01: он сдвинут
+		 * на три байта позже — именно это и нужно для HiLink-прошивки. */
+		"HiLink rewind (1f01 -> 14db/14dc)",
+		{ 0x55, 0x53, 0x42, 0x43, 0x12, 0x34, 0x56, 0x78,
+		  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11,
+		  0x06, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
 		  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }
 	},
 	{
@@ -390,15 +416,17 @@ static int unbind_if_needed(const struct found *f)
 	}
 	close(fd);
 
-	/* Ждём, пока драйвер реально отвалится — ->disconnect() не мгновенен. */
-	for (i = 0; i < 30; i++) {
+	/* Ждём, пока драйвер реально отвалится: ->disconnect() обычно занимает
+	 * миллисекунды, больше 1 с здесь ждать нечего — мы всё равно шлём команду
+	 * и через USBDEVFS_DISCONNECT, и через claim. */
+	for (i = 0; i < 10; i++) {
 		if (interface_driver(f->busid, f->cfgval, f->ifnum, drv, sizeof(drv)) != 0) {
 			printf("usb-storage отвязан от %s\n", id);
 			return 0;
 		}
 		usleep(100000);
 	}
-	fprintf(stderr, "предупреждение: usb-storage не отвязался от %s за 3с, пробуем всё равно\n", id);
+	fprintf(stderr, "предупреждение: usb-storage не отвязался от %s за 1с, пробуем всё равно\n", id);
 	return 0;
 }
 
@@ -439,20 +467,34 @@ static int resolve_node(struct found *f)
 }
 
 /*
+ * За сколько секунд правильная команда должна ОТВАЛИТЬ устройство от шины.
+ * E3372h/E8372h после рабочего CBW исчезают из sysfs за 0.3–1.5 с. Если за это
+ * время PID остался storage-шним, способ не сработал: ждать ещё 17 секунд
+ * бессмысленно — пора делать reset и пробовать следующий метод.
+ */
+#define SWITCH_DROP_SECS 3
+
+/*
  * Ждём, пока модем вернётся на шину с НЕ-storage PID.
  *
- * Проверять сразу после команды бессмысленно: устройство сначала отваливается,
- * потом заново перечисляется, и всё это занимает секунды — у upstream
- * usb_modeswitch для этих же PID стоит CheckSuccess=20. Пропажа каталога в sysfs
- * тоже не ответ: это середина переподключения, надо дождаться возвращения.
+ * Два разных таймаута:
+ *   1) короткий (SWITCH_DROP_SECS) — ждём, пока устройство ПОКИНЕТ шину;
+ *   2) полный (secs) — только если оно уже пропало (gone == 1), ждём
+ *      перезагрузки и нового PID. У upstream usb_modeswitch для этих PID
+ *      стоит CheckSuccess=20, и этот запас нужен именно здесь.
  *
- * Возвращает новый PID, или -1, если за отведённое время ничего не изменилось.
+ * Полная проверка «устройство есть и всё ещё флешка» в первом окне — верный
+ * признак не сработавшей команды, а не медленной перезагрузки.
+ *
+ * Возвращает новый PID, или -1, если способ не сработал.
  */
 static int wait_for_switch(const char *busid, int secs)
 {
+	const int drop_ticks = SWITCH_DROP_SECS * 10;
+	const int total_ticks = (SWITCH_DROP_SECS + secs) * 10;
 	int i, gone = 0;
 
-	for (i = 0; i < secs * 10; i++) {
+	for (i = 0; i < total_ticks; i++) {
 		int pid = sysfs_hex(busid, "idProduct");
 
 		if (pid < 0) {
@@ -461,6 +503,9 @@ static int wait_for_switch(const char *busid, int secs)
 			return pid;
 		} else if (gone) {
 			/* Вернулся — и снова флешкой. Способ не сработал. */
+			return -1;
+		} else if (i >= drop_ticks) {
+			/* За 3 с не пропал — команда его не задела. */
 			return -1;
 		}
 		usleep(100000);
@@ -960,7 +1005,8 @@ static int reset_device(struct found *f)
 	}
 	close(fd);
 
-	for (i = 0; i < 100; i++) {
+	/* Обычно modem возвращается за 0.5–1.5 с; 4 с — уже признак зависания. */
+	for (i = 0; i < 40; i++) {
 		usleep(100000);
 		if (sysfs_hex(f->busid, "idProduct") >= 0 && resolve_node(f) == 0) {
 			char drv[64];
@@ -972,20 +1018,61 @@ static int reset_device(struct found *f)
 			return 0;
 		}
 	}
-	fprintf(stderr, "сброс: устройство не вернулось за 10 с\n");
+	fprintf(stderr, "сброс: устройство не вернулось за 4 с\n");
 	return -1;
+}
+
+/*
+ * Сброс с полной подготовкой к следующей команде.
+ *
+ * devnum после сброса меняется, usb-storage прибинживается заново, поэтому
+ * мало одного ioctl: заново резолвим /dev/bus/usb/BBB/DDD, отвязываем драйвер
+ * и повторяем короткий SCSI-диалог с виртуальным CD-ROM — ровно тот «лишний»
+ * обмен, который есть у Windows и которого нет у ядра без sr_mod.
+ *
+ * Если модем уже ушёл с шины (успешное переключение без CSW), ждём его
+ * возвращения до 5 с: RESET некуда слать, пока device node отсутствует.
+ */
+static int reset_and_prepare(struct found *f, const char *why)
+{
+	int i;
+
+	for (i = 0; i < 50 && sysfs_hex(f->busid, "idProduct") < 0; i++)
+		usleep(100000);
+	if (resolve_node(f) != 0) {
+		fprintf(stderr, "сброс (%s): %s нет в sysfs\n", why, f->busid);
+		return -1;
+	}
+
+	printf("USBDEVFS_RESET: %s\n", why);
+	if (reset_device(f) != 0)
+		return -1;
+
+	/* reset_device() уже пересчитал node после возвращения устройства. */
+	if (unbind_if_needed(f) != 0)
+		fprintf(stderr, "unbind после сброса не удался, пробуем claim всё равно\n");
+	cdrom_probe(f);
+	return 0;
 }
 
 /*
  * Возвращает 0, если команда доехала (или устройство исчезло прямо на записи —
  * это успех), и 2, если запись отвалилась по таймауту: значит модем не отвечает
  * и есть смысл его сбросить, а не слать следующую команду в ту же пустоту.
+ *
+ * csw_missed (если не NULL) поднимается, когда ответ CSW не прочитан: на удачном
+ * переключении модем отваливается раньше, чем успевает его прислать. Вызывающий
+ * использует его вместе с исчезновением устройства в sysfs, чтобы не ждать
+ * новый PID там, где само устройство уже ушло с шины.
  */
-static int send_switch(const struct found *f, const uint8_t *msg)
+static int send_switch(const struct found *f, const uint8_t *msg, int *csw_missed)
 {
 	struct usbdevfs_ioctl detach;
 	struct usbdevfs_bulktransfer bulk;
 	int fd, ifnum = f->ifnum, transferred;
+
+	if (csw_missed)
+		*csw_missed = 0;
 
 	fd = open(f->node, O_RDWR);
 	if (fd < 0) {
@@ -1048,6 +1135,8 @@ static int send_switch(const struct found *f, const uint8_t *msg)
 				f->ep_out);
 			return 2;
 		}
+		if (csw_missed)
+			*csw_missed = 1;
 		fprintf(stderr, "bulk: %s (обычно это норма — модем уже переподключается)\n",
 			strerror(err));
 		return 0;
@@ -1073,13 +1162,22 @@ static int send_switch(const struct found *f, const uint8_t *msg)
 		memset(buf, 0, sizeof(buf));
 		csw.ep = (unsigned int)f->ep_in;
 		csw.len = sizeof(buf);
-		csw.timeout = 3000;
+		/*
+		 * Раньше здесь было 3000 мс: на неподдерживаемой команде модем
+		 * молчит на bulk-IN, и мы теряли 3 с до начала wait_for_switch(),
+		 * где теперь отведено всего 3 с на проверку «устройство пропало».
+		 * Рабочий CSW приходит быстрее, а если модем уходит в
+		 * переподключение, ioctl вернёт ENODEV — это и есть успех.
+		 */
+		csw.timeout = 1000;
 		csw.data = buf;
 
 		got = ioctl(fd, USBDEVFS_BULK, &csw);
 		if (got < 0) {
 			printf("CSW не прочитан (%s) — на удачном переключении это норма\n",
 			       strerror(errno));
+			if (csw_missed)
+				*csw_missed = 1;
 		} else if (got >= 13 && memcmp(buf, "USBS", 4) == 0) {
 			/* Последний байт CSW — bCSWStatus: 0 команда принята. */
 			printf("CSW: статус %d (%s)\n", buf[12],
@@ -1263,11 +1361,14 @@ int main(int argc, char **argv)
 	if (f.busid[0] == '\0') {
 		/*
 		 * Без busid проверять результат нечем (sysfs-путь неизвестен), так что
-		 * остаётся старое поведение: одна команда вслепую.
+		 * остаётся старое поведение: одна команда вслепую — первая в массиве,
+		 * без всяких исключений по PID.
 		 */
+		const uint8_t *msg = custom_ok ? custom : methods[0].msg;
+
 		if (unbind_if_needed(&f) != 0)
 			fprintf(stderr, "unbind не удался, пробуем claim всё равно\n");
-		return send_switch(&f, custom_ok ? custom : methods[0].msg);
+		return send_switch(&f, msg, NULL);
 	}
 
 	if (replay_only) {
@@ -1364,44 +1465,73 @@ int main(int argc, char **argv)
 		close(fd2);
 		return 0;
 	}
-	for (i = 0; i < (custom_ok ? 1 : N_METHODS); i++) {
-		const uint8_t *msg = custom_ok ? custom : methods[i].msg;
-		int pid, rc;
+	/*
+	 * Порядок фиксированный — как в methods[], без исключений по PID: 14fe бывает
+	 * и у stick-версии, и у HiLink-прошивки. Перед КАЖДОЙ новой попыткой сбрасываем
+	 * шину: Balong запоминает первую принятую команду 0x11 0x06 и последующие
+	 * только ACK-ает, не исполняя. Без сброса рабочая HiLink-команда до модема
+	 * никогда не дойдёт.
+	 */
+	{
+		int n = custom_ok ? 1 : N_METHODS;
 
-		printf("--- способ %d: %s\n", i + 1,
-		       custom_ok ? "сообщение из -m" : methods[i].name);
+		for (i = 0; i < n; i++) {
+			const uint8_t *msg = custom_ok ? custom : methods[i].msg;
+			int pid, rc, csw_missed = 0;
 
-		/* devnum мог смениться, если модем переподключился от прошлой попытки. */
-		if (resolve_node(&f) != 0) {
-			fprintf(stderr, "%s пропал с шины\n", f.busid);
-			return 2;
-		}
-		if (unbind_if_needed(&f) != 0)
-			fprintf(stderr, "unbind не удался, пробуем claim всё равно\n");
-		rc = send_switch(&f, msg);
+			printf("--- способ %d: %s\n", i + 1,
+			       custom_ok ? "сообщение из -m" : methods[i].name);
 
-		/*
-		 * Таймаут: команда не доехала. Один раз за весь запуск пробуем
-		 * сбросить модем и повторить этот же способ — дальше смысла нет,
-		 * иначе на мёртвом устройстве мы просто трижды сбросим шину.
-		 */
-		if (rc == 2 && !did_reset) {
-			did_reset = 1;
-			if (reset_device(&f) == 0 && resolve_node(&f) == 0) {
-				if (unbind_if_needed(&f) != 0)
-					fprintf(stderr, "unbind не удался, пробуем claim всё равно\n");
-				rc = send_switch(&f, msg);
+			/* devnum мог смениться, если модем переподключился от прошлой попытки. */
+			if (resolve_node(&f) != 0) {
+				fprintf(stderr, "%s пропал с шины\n", f.busid);
+				return 2;
 			}
-		}
-		if (rc != 0)
-			continue;
 
-		pid = wait_for_switch(f.busid, wait_secs);
-		if (pid >= 0) {
-			printf("переключился: PID стал %04x\n", (unsigned)pid);
-			return 0;
+			/* Сбрасываем состояние прошивки перед каждой новой попыткой,
+			 * иначе E3372h/E8372h блокирует повторные команды смены режима. */
+			if (i > 0) {
+				printf("сбрасываю модем перед следующей попыткой...\n");
+				if (reset_device(&f) != 0) {
+					fprintf(stderr, "%s не вернулся после сброса\n", f.busid);
+					return 2;
+				}
+			}
+			if (unbind_if_needed(&f) != 0)
+				fprintf(stderr, "unbind не удался, пробуем claim всё равно\n");
+			rc = send_switch(&f, msg, &csw_missed);
+
+			/*
+			 * Таймаут: команда не доехала. Один раз за весь запуск пробуем
+			 * сбросить модем и повторить этот же способ — дальше смысла нет,
+			 * иначе на мёртвом устройстве мы просто трижды сбросим шину.
+			 */
+			if (rc == 2 && !did_reset) {
+				did_reset = 1;
+				if (reset_and_prepare(&f, "после таймаута") == 0) {
+					csw_missed = 0;
+					rc = send_switch(&f, msg, &csw_missed);
+				}
+			}
+			if (rc != 0)
+				continue;
+
+			pid = wait_for_switch(f.busid, wait_secs);
+			if (pid >= 0) {
+				printf("переключился: PID стал %04x\n", (unsigned)pid);
+				return 0;
+			}
+			/*
+			 * После удачного переключения устройство может уйти с шины
+			 * раньше, чем здесь появится новый PID. CSW не прочитан +
+			 * пустой sysfs — тот же успех.
+			 */
+			if (csw_missed && sysfs_hex(f.busid, "idProduct") < 0) {
+				printf("переключился: устройство ушло с шины (CSW не прочитан)\n");
+				return 0;
+			}
+			printf("PID не изменился за %d с\n", wait_secs);
 		}
-		printf("PID не изменился за %d с\n", wait_secs);
 	}
 
 	/*
