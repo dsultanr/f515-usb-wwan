@@ -9,9 +9,13 @@
  *
  * Команда не одна. Прошивки Huawei за годы разошлись, и та, что переключает E3372
  * (12d1:14fe), молча игнорируется E8372h-153 (12d1:1f01): байты уходят, устройство
- * не реагирует и остаётся флешкой. Поэтому способы перебираются по очереди, и после
- * каждого мы ЖДЁМ и проверяем PID в sysfs — переподключение занимает секунды, а не
- * мгновение (upstream usb_modeswitch держит для этих PID CheckSuccess=20).
+ * не реагирует и остаётся флешкой. Поэтому первый способ выбирается по storage-PID:
+ * для 14fe — проверенный E3372-вариант, для 1f01 — HiLink-команда из mbbservice.
+ * Для HiLink/Balong ПЕРВАЯ команда должна быть правильной: SC_REWIND_11 сразу
+ * фиксирует USB-композицию и переперечисляет модем, а вернуться в 1f01 и слать
+ * следующую команду уже нельзя. Дальше способы перебираются по очереди, и после
+ * каждого мы ЖДЁМ и проверяем PID в sysfs — переподключение занимает секунды, а
+ * не мгновение (upstream usb_modeswitch держит для этих PID CheckSuccess=20).
  * Если не помог ни один — печатаем полный разбор дескрипторов: без него по одному
  * «не сработало» на чужой голове диагностировать нечего.
  *
@@ -66,11 +70,14 @@
 static const uint16_t storage_pids[] = { 0x14fe, 0x1f01, 0x1f02, 0x1446, 0x14ad, 0x1c0b, 0x1c1b };
 
 /*
- * Способы переключения, по порядку. Все три — стандартный CBW: signature "USBC",
+ * Способы переключения, по порядку. Все они — стандартный CBW: signature "USBC",
  * tag, длина передачи, флаги, длина команды и сама SCSI-команда.
  *
- * Первым идёт тот, что работает на нашей голове (E3372, 14fe -> 1506): менять
- * порядок нельзя, иначе рабочий сценарий начнёт ходить длинной дорогой.
+ * Первым по умолчанию идёт тот, что работает на нашей голове (E3372,
+ * 14fe -> 1506): менять порядок нельзя, иначе рабочий сценарий начнёт ходить
+ * длинной дорогой. Для storage-PID 1f01 вместо него первым становится
+ * hilink_rewind (см. ниже) — именно та команда, на которую отвечает
+ * HiLink-прошивка.
  */
 struct method {
 	const char *name;
@@ -80,9 +87,10 @@ struct method {
 static const struct method methods[] = {
 	{
 		/* Вариант, которым переключается НАША голова (E3372, 14fe -> 1506).
-		 * Строго первым: он проверен на железе, и рабочий сценарий не должен
-		 * ходить длинной дорогой. Это не тот же байт-в-байт HuaweiNewMode, что
-		 * в upstream (см. следующий) — у него обнулён хвост профиля. */
+		 * Первым по умолчанию: он проверен на железе, и рабочий сценарий не
+		 * должен ходить длинной дорогой. Для 1f01 его опережает hilink_rewind.
+		 * Это не тот же байт-в-байт HuaweiNewMode, что в upstream (см. следующий)
+		 * — у него обнулён хвост профиля. */
 		"вариант E3372 (11 06 20 00 00 01)",
 		{ 0x55, 0x53, 0x42, 0x43, 0x12, 0x34, 0x56, 0x78,
 		  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11,
@@ -144,6 +152,27 @@ static const struct method methods[] = {
 };
 
 #define N_METHODS ((int)(sizeof(methods) / sizeof(methods[0])))
+
+/*
+ * HiLink-команда из MobileBrServ/mbbservice с CD этого же модема
+ * (версия 22.001.27.00.03). Проверена на железе: 12d1:1f01 ->
+ * 12d1:14dc, после чего в Windows поднимается CDC ECM (MI_00/MI_01).
+ * Отличается от предыдущего варианта позицией байта 01: он сдвинут
+ * на три байта позже — именно это и нужно для HiLink-прошивки.
+ * Для 1f01 её нужно слать ПЕРВОЙ: после SC_REWIND_11 устройство уходит
+ * с шины и возвращается уже с новым PID, так что «попробовать потом»
+ * не получится — неправильная первая команда определяет исход.
+ *
+ * В общий массив methods[] не кладём: для 14fe она была бы лишним
+ * заходом. main() подставляет её первой только при PID 1f01.
+ */
+static const struct method hilink_rewind = {
+	"HiLink rewind (1f01 -> 14db/14dc)",
+	{ 0x55, 0x53, 0x42, 0x43, 0x12, 0x34, 0x56, 0x78,
+	  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11,
+	  0x06, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+	  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }
+};
 
 /* Дескрипторы разбираем сами, чтобы не тянуть linux/usb/ch9.h из чужого sysroot. */
 struct desc_hdr { uint8_t bLength; uint8_t bDescriptorType; };
@@ -1098,7 +1127,7 @@ int main(int argc, char **argv)
 {
 	struct found f;
 	int dry_run = 0, i, wait_secs = 20, custom_ok = 0, did_reset = 0, probe_only = 0, ctrl_only = 0, win_only = 0, xctl = 0;
-	int winsys_only = 0, bias_min = 0, replay_only = 0;
+	int winsys_only = 0, bias_min = 0, replay_only = 0, hilink_first = 0;
 	unsigned xt = 0, xr = 0, xv = 0, xi = 0, xl = 0;
 	uint8_t xdata[512];
 	int xdata_len = 0;
@@ -1246,6 +1275,12 @@ int main(int argc, char **argv)
 	if (f.vid != HUAWEI_VENDOR)
 		fprintf(stderr, "предупреждение: это не Huawei (vid %04x)\n", f.vid);
 
+	/* HiLink: первая команда решает исход — после ре-энумерации менять её поздно. */
+	hilink_first = !custom_ok && f.pid == 0x1f01;
+	printf("первый способ для PID %04x: %s\n", f.pid,
+	       custom_ok ? "сообщение из -m" :
+	       hilink_first ? hilink_rewind.name : methods[0].name);
+
 	{
 		char drv[64];
 		if (f.busid[0] && interface_driver(f.busid, f.cfgval, f.ifnum, drv, sizeof(drv)) == 0)
@@ -1267,7 +1302,8 @@ int main(int argc, char **argv)
 		 */
 		if (unbind_if_needed(&f) != 0)
 			fprintf(stderr, "unbind не удался, пробуем claim всё равно\n");
-		return send_switch(&f, custom_ok ? custom : methods[0].msg);
+		return send_switch(&f, custom_ok ? custom :
+				   hilink_first ? hilink_rewind.msg : methods[0].msg);
 	}
 
 	if (replay_only) {
@@ -1364,12 +1400,20 @@ int main(int argc, char **argv)
 		close(fd2);
 		return 0;
 	}
-	for (i = 0; i < (custom_ok ? 1 : N_METHODS); i++) {
-		const uint8_t *msg = custom_ok ? custom : methods[i].msg;
+	for (i = 0; i < (custom_ok ? 1 : N_METHODS + (hilink_first ? 1 : 0)); i++) {
+		const uint8_t *msg = custom;
+		const char *name = "сообщение из -m";
+		const struct method *m = NULL;
 		int pid, rc;
 
-		printf("--- способ %d: %s\n", i + 1,
-		       custom_ok ? "сообщение из -m" : methods[i].name);
+		if (!custom_ok) {
+			m = (hilink_first && i == 0) ? &hilink_rewind
+						     : &methods[hilink_first ? i - 1 : i];
+			msg = m->msg;
+			name = m->name;
+		}
+
+		printf("--- способ %d: %s\n", i + 1, name);
 
 		/* devnum мог смениться, если модем переподключился от прошлой попытки. */
 		if (resolve_node(&f) != 0) {
@@ -1417,7 +1461,7 @@ int main(int argc, char **argv)
 			if (cfg == f.cfgval)
 				continue;
 			printf("--- способ %d: конфигурация USB %d из %d\n",
-			       N_METHODS + cfg, cfg, f.nconfigs);
+			       N_METHODS + (hilink_first ? 1 : 0) + cfg, cfg, f.nconfigs);
 			if (try_config_switch(&f, cfg) != 0)
 				continue;
 			pid = wait_for_switch(f.busid, wait_secs);
