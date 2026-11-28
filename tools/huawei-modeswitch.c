@@ -1482,23 +1482,18 @@ int main(int argc, char **argv)
 			printf("--- способ %d: %s\n", i + 1,
 			       custom_ok ? "сообщение из -m" : methods[i].name);
 
-			/* devnum мог смениться, если модем переподключился от прошлой попытки. */
-			if (resolve_node(&f) != 0) {
-				fprintf(stderr, "%s пропал с шины\n", f.busid);
-				return 2;
-			}
-
-			/* Сбрасываем состояние прошивки перед каждой новой попыткой,
-			 * иначе E3372h/E8372h блокирует повторные команды смены режима. */
 			if (i > 0) {
-				printf("сбрасываю модем перед следующей попыткой...\n");
-				if (reset_device(&f) != 0) {
-					fprintf(stderr, "%s не вернулся после сброса\n", f.busid);
+				if (reset_and_prepare(&f, "перед следующей попыткой") != 0)
+					return 2;
+			} else {
+				if (resolve_node(&f) != 0) {
+					fprintf(stderr, "%s пропал с шины\n", f.busid);
 					return 2;
 				}
+				if (unbind_if_needed(&f) != 0)
+					fprintf(stderr, "unbind не удался, пробуем claim всё равно\n");
 			}
-			if (unbind_if_needed(&f) != 0)
-				fprintf(stderr, "unbind не удался, пробуем claim всё равно\n");
+
 			rc = send_switch(&f, msg, &csw_missed);
 
 			/*
@@ -1562,7 +1557,7 @@ int main(int argc, char **argv)
 	/* Последним — другой транспорт: управляющий запрос вместо bulk-команды. */
 	if (!custom_ok) {
 		printf("--- последний способ: управляющий запрос HuaweiMode\n");
-		if (resolve_node(&f) == 0) {
+		if (reset_and_prepare(&f, "перед HuaweiMode") == 0) {
 			send_huawei_control(&f);
 			if (wait_for_switch(f.busid, wait_secs) >= 0) {
 				printf("переключился: PID стал %04x\n",
